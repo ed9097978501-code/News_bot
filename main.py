@@ -20,23 +20,51 @@ CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0").strip())
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0").strip())
 DEEPL_API_KEY = os.environ.get("DEEPL_API_KEY", "").strip()
 
+# Источники новостей по Калининграду и области
 RSS_SOURCES = [
-    {"url": "https://news.google.com/rss/search?q=Калининград+OR+%22Калининградская+область%22&hl=ru&gl=RU&ceid=RU:ru", "lang": "ru"},
+    {
+        "url": "https://news.google.com/rss/search?q=%D0%9A%D0%B0%D0%BB%D0%B8%D0%BD%D0%B8%D0%BD%D0%B3%D1%80%D0%B0%D0%B4+OR+%22%D0%9A%D0%B0%D0%BB%D0%B8%D0%BD%D0%B8%D0%BD%D0%B3%D1%80%D0%B0%D0%B4%D1%81%D0%BA%D0%B0%D1%8F+%D0%BE%D0%B1%D0%BB%D0%B0%D1%81%D1%82%D1%8C%22&hl=ru&gl=RU&ceid=RU:ru",
+        "lang": "ru",
+    },
     {"url": "https://www.newkaliningrad.ru/news/rss.xml", "lang": "ru"},
-    {"url": "http://klgd.ru/rss/index.php?rss=y", "lang": "ru"},
+    {"url": "https://klops.ru/rss", "lang": "ru"},
 ]
 
- INCLUDE_KEYWORDS = [
-    "Калининград", "Калининградская область",
-    "Зеленоградск", "Светлогорск", "Балтийск",
-    "Гусев", "Черняховск", "Советск",
-    "Куршская коса", "Балтика",
+# Обязательные слова для публикации
+INCLUDE_KEYWORDS = [
+    "Калининград",
+    "Калининградская область",
+    "Зеленоградск",
+    "Светлогорск",
+    "Балтийск",
+    "Гусев",
+    "Черняховск",
+    "Советск",
+    "Гурьевск",
+    "Гвардейск",
+    "Пионерский",
+    "Мамоново",
+    "Ладушкин",
+    "Янтарный",
+    "Куршская коса",
+    "Балтийская коса",
+    "Балтика",
+]
+
+# Стоп-слова
+EXCLUDE_KEYWORDS = [
+    "реклама",
+    "партнёрский материал",
+    "advertisement",
+    "sponsored",
+    "гороскоп",
+    "кроссворд",
 ]
 
 POLL_INTERVAL_MIN = 30
-PER_SOURCE_LIMIT = 5
+PER_SOURCE_LIMIT = 15
 MAX_POSTS_PER_CYCLE = 5
-MAX_AGE_HOURS = 6
+MAX_AGE_HOURS = 12
 PUBLISH_DELAY_SEC = 3
 DB_PATH = "news.db"
 
@@ -241,15 +269,19 @@ async def publish_new_news():
             if item["image"]:
                 try:
                     await bot.send_photo(
-                        CHANNEL_ID, item["image"],
-                        caption=caption, parse_mode="HTML",
+                        CHANNEL_ID,
+                        item["image"],
+                        caption=caption,
+                        parse_mode="HTML",
                     )
                     sent = True
                 except Exception as e:
                     log.warning(f"Photo send failed, fallback to text: {e}")
             if not sent:
                 await bot.send_message(
-                    CHANNEL_ID, caption, parse_mode="HTML",
+                    CHANNEL_ID,
+                    caption,
+                    parse_mode="HTML",
                     disable_web_page_preview=False,
                 )
             await mark_published(item["link"])
@@ -280,7 +312,7 @@ async def cmd_start(message: Message):
 async def cmd_fetch(message: Message):
     if not _is_admin(message):
         return
-    await message.answer("🔄 Собираю свежие новости...")
+    await message.answer("🔄 Собираю новости Калининграда...")
     await publish_new_news()
     await message.answer("✅ Готово")
 
@@ -294,7 +326,8 @@ async def cmd_status(message: Message):
         f"📡 Канал: {CHANNEL_ID}\n"
         f"🗂 Опубликовано записей: {n}\n"
         f"⏱ Интервал: {POLL_INTERVAL_MIN} мин\n"
-        f"🕒 Только новости за последние {MAX_AGE_HOURS} ч"
+        f"📍 Тематика: Калининград и область\n"
+        f"🕒 Свежесть: за последние {MAX_AGE_HOURS} ч"
     )
 
 
@@ -310,7 +343,9 @@ async def cmd_test(message: Message):
         caption = format_caption(item)
         try:
             if item["image"]:
-                await message.answer_photo(item["image"], caption=caption, parse_mode="HTML")
+                await message.answer_photo(
+                    item["image"], caption=caption, parse_mode="HTML"
+                )
             else:
                 await message.answer(caption, parse_mode="HTML")
             shown += 1
@@ -319,7 +354,7 @@ async def cmd_test(message: Message):
         except Exception as e:
             await message.answer(f"⚠️ {e}")
     if shown == 0:
-        await message.answer("Свежих новостей сейчас нет.")
+        await message.answer("Свежих новостей Калининграда сейчас нет.")
 
 
 async def main():
