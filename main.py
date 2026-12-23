@@ -60,10 +60,11 @@ EXCLUDE_KEYWORDS = [
     "кроссворд",
 ]
 
-POLL_INTERVAL_MIN = 30
+# 1 новость раз в 60 минут
+POLL_INTERVAL_MIN = 60
 PER_SOURCE_LIMIT = 15
-MAX_POSTS_PER_CYCLE = 5
-MAX_AGE_HOURS = 12
+MAX_POSTS_PER_CYCLE = 1
+MAX_AGE_HOURS = 24
 PUBLISH_DELAY_SEC = 3
 DB_PATH = "news.db"
 
@@ -402,7 +403,7 @@ async def fetch_all():
     return items
 
 
-def split_text(text: str, limit: int = 3900):
+def split_text(text: str, limit: int = 3500):
     chunks = []
     while len(text) > limit:
         cut = text.rfind("\n", 0, limit)
@@ -418,14 +419,18 @@ def split_text(text: str, limit: int = 3900):
 
 
 async def send_item_to_chat(chat_id: int, item: dict):
-    title = html.escape(item["title"])
-    body = (item.get("full_text") or item.get("summary") or "").strip()
-    src_tag = "#" + re.sub(r"\W+", "_", item["source"]).strip("_")[:30]
+    title_raw = item["title"]
+    title = html.escape(title_raw)
+    if len(title) > 900:
+        title = title[:900].rsplit(" ", 1)[0] + "…"
 
-    if item["title"]:
-        tl = item["title"].lower()
+    body = (item.get("full_text") or item.get("summary") or "").strip()
+    if title_raw:
+        tl = title_raw.lower()
         if body.lower().startswith(tl):
-            body = body[len(item["title"]):].lstrip(" -—–:|")
+            body = body[len(title_raw):].lstrip(" -—–:|")
+
+    src_tag = "#" + re.sub(r"\W+", "_", item["source"]).strip("_")[:30]
 
     photo_sent = False
     if item.get("image"):
@@ -463,17 +468,24 @@ async def send_item_to_chat(chat_id: int, item: dict):
             disable_web_page_preview=True,
         )
 
-    full_text = body
-    if src_tag:
-        full_text = f"{body}\n\n{src_tag}".strip()
-
-    if full_text:
-        for chunk in split_text(full_text):
+    if body:
+        chunks = split_text(body, limit=3400)
+        for i, chunk in enumerate(chunks):
+            chunk_html = html.escape(chunk)
+            if len(chunk_html) > 220:
+                text_msg = f"<blockquote expandable>{chunk_html}</blockquote>"
+            else:
+                text_msg = chunk_html
+            if i == len(chunks) - 1 and src_tag:
+                text_msg += f"\n\n{src_tag}"
             await bot.send_message(
                 chat_id,
-                chunk,
+                text_msg,
+                parse_mode="HTML",
                 disable_web_page_preview=True,
             )
+    elif src_tag:
+        await bot.send_message(chat_id, src_tag, parse_mode="HTML")
 
 
 async def prepare_item_full_text(item: dict):
@@ -531,7 +543,7 @@ async def cmd_start(message: Message):
 async def cmd_fetch(message: Message):
     if not _is_admin(message):
         return
-    await message.answer("🔄 Собираю новости Калининграда с картинками...")
+    await message.answer("🔄 Собираю новость Калининграда...")
     await publish_new_news()
     await message.answer("✅ Готово")
 
@@ -544,7 +556,8 @@ async def cmd_status(message: Message):
     await message.answer(
         f"📡 Канал: {CHANNEL_ID}\n"
         f"🗂 Опубликовано записей: {n}\n"
-        f"⏱ Интервал: {POLL_INTERVAL_MIN} мин\n"
+        f"⏱ Интервал: раз в {POLL_INTERVAL_MIN} мин\n"
+        f"📤 За цикл: {MAX_POSTS_PER_CYCLE} новость\n"
         f"📍 Тематика: Калининград и область\n"
         f"🕒 Свежесть: за последние {MAX_AGE_HOURS} ч"
     )
