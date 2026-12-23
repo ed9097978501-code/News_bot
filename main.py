@@ -21,17 +21,16 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID", "0").strip())
 DEEPL_API_KEY = os.environ.get("DEEPL_API_KEY", "").strip()
 
 RSS_SOURCES = [
-    {"url": "https://lenta.ru/rss/news", "lang": "ru"},
-    {"url": "https://tass.ru/rss/v2.xml", "lang": "ru"},
-    {"url": "https://habr.com/ru/rss/news/", "lang": "ru"},
-    {"url": "https://feeds.bbci.co.uk/news/world/rss.xml", "lang": "en"},
-    {"url": "https://www.theverge.com/rss/index.xml", "lang": "en"},
+    {"url": "https://news.google.com/rss/search?q=Калининград+OR+%22Калининградская+область%22&hl=ru&gl=RU&ceid=RU:ru", "lang": "ru"},
+    {"url": "https://www.newkaliningrad.ru/news/rss.xml", "lang": "ru"},
+    {"url": "http://klgd.ru/rss/index.php?rss=y", "lang": "ru"},
 ]
 
-INCLUDE_KEYWORDS = []
-EXCLUDE_KEYWORDS = [
-    "реклама", "партнёрский материал", "advertisement", "sponsored",
-    "гороскоп", "кроссворд",
+ INCLUDE_KEYWORDS = [
+    "Калининград", "Калининградская область",
+    "Зеленоградск", "Светлогорск", "Балтийск",
+    "Гусев", "Черняховск", "Советск",
+    "Куршская коса", "Балтика",
 ]
 
 POLL_INTERVAL_MIN = 30
