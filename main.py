@@ -1,5 +1,6 @@
 import asyncio
 import calendar
+import html
 import logging
 import os
 import re
@@ -9,6 +10,7 @@ from typing import Optional
 import aiosqlite
 import feedparser
 import httpx
+import trafilatura
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.filters import Command
@@ -20,17 +22,15 @@ CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0").strip())
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0").strip())
 DEEPL_API_KEY = os.environ.get("DEEPL_API_KEY", "").strip()
 
-# Источники новостей по Калининграду и области
+# Прямые RSS источники по Калининграду
 RSS_SOURCES = [
-    {
-        "url": "https://news.google.com/rss/search?q=%D0%9A%D0%B0%D0%BB%D0%B8%D0%BD%D0%B8%D0%BD%D0%B3%D1%80%D0%B0%D0%B4+OR+%22%D0%9A%D0%B0%D0%BB%D0%B8%D0%BD%D0%B8%D0%BD%D0%B3%D1%80%D0%B0%D0%B4%D1%81%D0%BA%D0%B0%D1%8F+%D0%BE%D0%B1%D0%BB%D0%B0%D1%81%D1%82%D1%8C%22&hl=ru&gl=RU&ceid=RU:ru",
-        "lang": "ru",
-    },
     {"url": "https://www.newkaliningrad.ru/news/rss.xml", "lang": "ru"},
     {"url": "https://klops.ru/rss", "lang": "ru"},
+    {"url": "https://rugrad.eu/rss/", "lang": "ru"},
+    {"url": "https://www.kaliningrad.kp.ru/rss/", "lang": "ru"},
+    {"url": "https://kgd.ru/rss", "lang": "ru"},
 ]
 
-# Обязательные слова для публикации
 INCLUDE_KEYWORDS = [
     "Калининград",
     "Калининградская область",
@@ -51,7 +51,6 @@ INCLUDE_KEYWORDS = [
     "Балтика",
 ]
 
-# Стоп-слова
 EXCLUDE_KEYWORDS = [
     "реклама",
     "партнёрский материал",
@@ -165,7 +164,10 @@ IMG_RE = re.compile(r'<img[^>]+src="([^"]+)"')
 
 
 def _clean(text: str) -> str:
-    return TAG_RE.sub("", text or "").strip()
+    text = TAG_RE.sub("", text or "")
+    text = html.unescape(text)
+    text = text.replace("\xa0", " ")
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def _extract_image(entry) -> Optional[str]:
@@ -200,6 +202,35 @@ def _entry_timestamp(entry) -> float:
         return 0.0
 
 
+async def fetch_full_text(url: str) -> str:
+    if not url:
+        return ""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0 Safari/537.36"
+        )
+    }
+    try:
+        async with httpx.AsyncClient(
+            timeout=15, follow_redirects=True, headers=headers
+        ) as client:
+            r = await client.get(url)
+            if r.status_code != 200:
+                return ""
+            extracted = trafilatura.extract(
+                r.text,
+                include_comments=False,
+                include_tables=False,
+                include_images=False,
+            )
+            return (extracted or "").strip()
+    except Exception as e:
+        log.warning(f"Full text error {url}: {e}")
+        return ""
+
+
 async def fetch_all():
     items = []
     now_ts = time.time()
@@ -210,6 +241,7 @@ async def fetch_all():
         try:
             feed = feedparser.parse(url)
             source_name = feed.feed.get("title", url)
+
             for entry in feed.entries[:PER_SOURCE_LIMIT]:
                 ts = _entry_timestamp(entry)
                 if ts <= 0 or (now_ts - ts) > max_age_sec:
@@ -241,18 +273,79 @@ async def fetch_all():
     return items
 
 
-def format_caption(item: dict) -> str:
-    parts = [f"📰 <b>{item['title']}</b>"]
-    if item["summary"]:
-        parts.append(item["summary"])
-    src_tag = "#" + re.sub(r"\W+", "_", item["source"])[:30]
-    parts.append(f"🔗 <a href=\"{item['link']}\">Читать</a> | {src_tag}")
-    return "\n\n".join(parts)
+def build_messages(item: dict):
+    title_html = f"📰 <b>{html.escape(item['title'])}</b>"
+    body = (item.get("full_text") or item.get("summary") or "").strip()
+
+    src_tag = "#" + re.sub(r"\W+", "_", item["source"]).strip("_")[:30]
+
+    body_escaped = ""
+    if body:
+        body_escaped = html.escape(body)
+        if len(body_escaped) > 3500:
+            body_escaped = body_escaped[:3500].rsplit(" ", 1)[0] + "…"
+
+    full_text_msg = title_html
+    if body_escaped:
+        full_text_msg += "\n\n" + body_escaped
+    full_text_msg += "\n\n" + src_tag
+
+    caption = title_html
+    if body_escaped:
+        candidate = f"{title_html}\n\n{body_escaped}\n\n{src_tag}"
+        if len(candidate) <= 950:
+            caption = candidate
+
+    return caption, full_text_msg, body_escaped, src_tag
+
+
+async def send_item_to_chat(chat_id: int, item: dict):
+    caption, full_text_msg, body_escaped, src_tag = build_messages(item)
+
+    photo_sent = False
+    if item["image"]:
+        try:
+            await bot.send_photo(
+                chat_id,
+                item["image"],
+                caption=caption,
+                parse_mode="HTML",
+            )
+            photo_sent = True
+        except Exception as e:
+            log.warning(f"Photo send failed, fallback to text: {e}")
+
+    if photo_sent:
+        if caption != full_text_msg:
+            rest = (body_escaped + "\n\n" + src_tag).strip()
+            await bot.send_message(
+                chat_id,
+                rest,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+    else:
+        await bot.send_message(
+            chat_id,
+            full_text_msg,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+
+async def prepare_item_full_text(item: dict):
+    full_text = await fetch_full_text(item["link"])
+    if full_text:
+        title_lower = item["title"].lower()
+        if full_text.lower().startswith(title_lower):
+            full_text = full_text[len(item["title"]):].lstrip(" -—–:|")
+    item["full_text"] = full_text
 
 
 async def publish_new_news():
     items = await fetch_all()
     published = 0
+
     for item in items:
         if published >= MAX_POSTS_PER_CYCLE:
             break
@@ -263,32 +356,15 @@ async def publish_new_news():
         if not matches_filters(item):
             continue
 
-        caption = format_caption(item)
-        sent = False
         try:
-            if item["image"]:
-                try:
-                    await bot.send_photo(
-                        CHANNEL_ID,
-                        item["image"],
-                        caption=caption,
-                        parse_mode="HTML",
-                    )
-                    sent = True
-                except Exception as e:
-                    log.warning(f"Photo send failed, fallback to text: {e}")
-            if not sent:
-                await bot.send_message(
-                    CHANNEL_ID,
-                    caption,
-                    parse_mode="HTML",
-                    disable_web_page_preview=False,
-                )
+            await prepare_item_full_text(item)
+            await send_item_to_chat(CHANNEL_ID, item)
             await mark_published(item["link"])
             published += 1
             await asyncio.sleep(PUBLISH_DELAY_SEC)
         except Exception as e:
             log.error(f"Publish error: {e}")
+
     log.info(f"Cycle done. Published: {published}")
 
 
@@ -312,7 +388,7 @@ async def cmd_start(message: Message):
 async def cmd_fetch(message: Message):
     if not _is_admin(message):
         return
-    await message.answer("🔄 Собираю новости Калининграда...")
+    await message.answer("🔄 Собираю полные новости Калининграда...")
     await publish_new_news()
     await message.answer("✅ Готово")
 
@@ -340,19 +416,15 @@ async def cmd_test(message: Message):
     for item in items:
         if not matches_filters(item):
             continue
-        caption = format_caption(item)
         try:
-            if item["image"]:
-                await message.answer_photo(
-                    item["image"], caption=caption, parse_mode="HTML"
-                )
-            else:
-                await message.answer(caption, parse_mode="HTML")
+            await prepare_item_full_text(item)
+            await send_item_to_chat(message.chat.id, item)
             shown += 1
             if shown >= 3:
                 break
         except Exception as e:
             await message.answer(f"⚠️ {e}")
+            break
     if shown == 0:
         await message.answer("Свежих новостей Калининграда сейчас нет.")
 
