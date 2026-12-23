@@ -6,6 +6,7 @@ import os
 import re
 import time
 from typing import Optional
+from urllib.parse import urljoin
 
 import aiosqlite
 import feedparser
@@ -14,7 +15,7 @@ import trafilatura
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import BufferedInputFile, Message
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -22,7 +23,6 @@ CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0").strip())
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0").strip())
 DEEPL_API_KEY = os.environ.get("DEEPL_API_KEY", "").strip()
 
-# Прямые RSS источники по Калининграду
 RSS_SOURCES = [
     {"url": "https://www.newkaliningrad.ru/news/rss.xml", "lang": "ru"},
     {"url": "https://klops.ru/rss", "lang": "ru"},
@@ -160,7 +160,32 @@ async def translate_to_ru(text: str) -> str:
 
 
 TAG_RE = re.compile(r"<[^>]+>")
-IMG_RE = re.compile(r'<img[^>]+src="([^"]+)"')
+IMG_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.I)
+OG_IMAGE_RE = re.compile(
+    r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']',
+    re.I,
+)
+OG_IMAGE_RE2 = re.compile(
+    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)',
+    re.I,
+)
+
+STOP_MARKERS = [
+    "читайте также",
+    "читайте так же",
+    "новости по теме",
+    "другие новости",
+    "подписывайтесь",
+    "нашли ошибку",
+    "реклама",
+    "теги:",
+    "обсудить",
+    "комментарии",
+]
+
+BAD_IMAGE_MARKERS = (
+    "logo", "icon", "pixel", "banner", "avatar", "sprite", "emoji", "svg", ".gif"
+)
 
 
 def _clean(text: str) -> str:
@@ -170,25 +195,93 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _extract_image(entry) -> Optional[str]:
+def clean_article_text(raw: str) -> str:
+    if not raw:
+        return ""
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    lower = text.lower()
+
+    cut_pos = len(text)
+    for marker in STOP_MARKERS:
+        idx = lower.find(marker)
+        if idx != -1 and idx > 80:
+            cut_pos = min(cut_pos, idx)
+    text = text[:cut_pos]
+
+    lines = []
+    seen = set()
+    for line in text.split("\n"):
+        line = re.sub(r"[ \t\xa0]+", " ", line).strip()
+        if not line:
+            continue
+        if len(line) <= 2 and not any(c.isalnum() for c in line):
+            continue
+        low_line = line.lower()
+        if low_line.startswith(("фото:", "видео:", "источник:", "читайте также")):
+            continue
+        if line in seen:
+            continue
+        seen.add(line)
+        lines.append(line)
+
+    return "\n".join(lines)
+
+
+def _is_good_image_url(url: str) -> bool:
+    if not url:
+        return False
+    u = url.lower().strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    if any(bad in u for bad in BAD_IMAGE_MARKERS):
+        return False
+    return True
+
+
+def _extract_image_from_html(page_url: str, raw_html: str) -> Optional[str]:
+    if not raw_html:
+        return None
+    m = OG_IMAGE_RE.search(raw_html) or OG_IMAGE_RE2.search(raw_html)
+    if m:
+        img_url = urljoin(page_url, html.unescape(m.group(1).strip()))
+        if _is_good_image_url(img_url):
+            return img_url
+    for m in IMG_RE.finditer(raw_html):
+        img_url = urljoin(page_url, html.unescape(m.group(1).strip()))
+        if _is_good_image_url(img_url):
+            return img_url
+    return None
+
+
+def _extract_image(entry, page_url: str = "") -> Optional[str]:
     for m in entry.get("media_content", []):
         url = m.get("url")
         mime = m.get("type", "")
         if url and (not mime or mime.startswith("image")):
-            return url
+            full = urljoin(page_url, url) if page_url else url
+            if _is_good_image_url(full):
+                return full
     for t in entry.get("media_thumbnail", []):
         if t.get("url"):
-            return t["url"]
+            full = urljoin(page_url, t["url"]) if page_url else t["url"]
+            if _is_good_image_url(full):
+                return full
     for e in entry.get("enclosures", []):
         if e.get("type", "").startswith("image") and e.get("href"):
-            return e["href"]
+            full = urljoin(page_url, e["href"]) if page_url else e["href"]
+            if _is_good_image_url(full):
+                return full
     for l in entry.get("links", []):
         if l.get("type", "").startswith("image") and l.get("href"):
-            return l["href"]
+            full = urljoin(page_url, l["href"]) if page_url else l["href"]
+            if _is_good_image_url(full):
+                return full
     if entry.get("summary"):
         m = IMG_RE.search(entry["summary"])
         if m:
-            return m.group(1)
+            full = urljoin(page_url, html.unescape(m.group(1))) if page_url else m.group(1)
+            if _is_good_image_url(full):
+                return full
     return None
 
 
@@ -202,15 +295,16 @@ def _entry_timestamp(entry) -> float:
         return 0.0
 
 
-async def fetch_full_text(url: str) -> str:
+async def fetch_article(url: str):
     if not url:
-        return ""
+        return "", None
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/120.0 Safari/537.36"
-        )
+        ),
+        "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
     }
     try:
         async with httpx.AsyncClient(
@@ -218,17 +312,52 @@ async def fetch_full_text(url: str) -> str:
         ) as client:
             r = await client.get(url)
             if r.status_code != 200:
-                return ""
+                return "", None
+            page_html = r.text
+
+            img_url = _extract_image_from_html(url, page_html)
+
             extracted = trafilatura.extract(
-                r.text,
+                page_html,
+                url=url,
                 include_comments=False,
                 include_tables=False,
                 include_images=False,
+                favor_precision=True,
+                deduplicate=True,
             )
-            return (extracted or "").strip()
+            text = clean_article_text(extracted or "")
+            return text, img_url
     except Exception as e:
-        log.warning(f"Full text error {url}: {e}")
-        return ""
+        log.warning(f"Article fetch error {url}: {e}")
+        return "", None
+
+
+async def download_image(url: str) -> Optional[bytes]:
+    if not url:
+        return None
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0 Safari/537.36"
+        ),
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    try:
+        async with httpx.AsyncClient(
+            timeout=15, follow_redirects=True, headers=headers
+        ) as client:
+            r = await client.get(url)
+            if r.status_code == 200 and len(r.content) > 1000:
+                ctype = (r.headers.get("content-type") or "").lower()
+                if "image" in ctype or url.lower().split("?")[0].endswith(
+                    (".jpg", ".jpeg", ".png", ".webp")
+                ):
+                    return r.content
+    except Exception as e:
+        log.warning(f"Image download error {url}: {e}")
+    return None
 
 
 async def fetch_all():
@@ -250,7 +379,7 @@ async def fetch_all():
                 title = _clean(entry.get("title", ""))
                 summary = _clean(entry.get("summary", ""))[:400]
                 link = entry.get("link", "")
-                image = _extract_image(entry)
+                image = _extract_image(entry, link)
 
                 if lang != "ru":
                     title = await translate_to_ru(title)
@@ -273,73 +402,87 @@ async def fetch_all():
     return items
 
 
-def build_messages(item: dict):
-    title_html = f"📰 <b>{html.escape(item['title'])}</b>"
-    body = (item.get("full_text") or item.get("summary") or "").strip()
-
-    src_tag = "#" + re.sub(r"\W+", "_", item["source"]).strip("_")[:30]
-
-    body_escaped = ""
-    if body:
-        body_escaped = html.escape(body)
-        if len(body_escaped) > 3500:
-            body_escaped = body_escaped[:3500].rsplit(" ", 1)[0] + "…"
-
-    full_text_msg = title_html
-    if body_escaped:
-        full_text_msg += "\n\n" + body_escaped
-    full_text_msg += "\n\n" + src_tag
-
-    caption = title_html
-    if body_escaped:
-        candidate = f"{title_html}\n\n{body_escaped}\n\n{src_tag}"
-        if len(candidate) <= 950:
-            caption = candidate
-
-    return caption, full_text_msg, body_escaped, src_tag
+def split_text(text: str, limit: int = 3900):
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut == -1:
+            cut = text.rfind(" ", 0, limit)
+        if cut == -1:
+            cut = limit
+        chunks.append(text[:cut].strip())
+        text = text[cut:].strip()
+    if text:
+        chunks.append(text)
+    return chunks
 
 
 async def send_item_to_chat(chat_id: int, item: dict):
-    caption, full_text_msg, body_escaped, src_tag = build_messages(item)
+    title = html.escape(item["title"])
+    body = (item.get("full_text") or item.get("summary") or "").strip()
+    src_tag = "#" + re.sub(r"\W+", "_", item["source"]).strip("_")[:30]
+
+    if item["title"]:
+        tl = item["title"].lower()
+        if body.lower().startswith(tl):
+            body = body[len(item["title"]):].lstrip(" -—–:|")
 
     photo_sent = False
-    if item["image"]:
-        try:
-            await bot.send_photo(
-                chat_id,
-                item["image"],
-                caption=caption,
-                parse_mode="HTML",
-            )
-            photo_sent = True
-        except Exception as e:
-            log.warning(f"Photo send failed, fallback to text: {e}")
+    if item.get("image"):
+        img_bytes = await download_image(item["image"])
+        if img_bytes:
+            try:
+                photo_file = BufferedInputFile(img_bytes, filename="photo.jpg")
+                await bot.send_photo(
+                    chat_id,
+                    photo_file,
+                    caption=f"📰 <b>{title}</b>",
+                    parse_mode="HTML",
+                )
+                photo_sent = True
+            except Exception as e:
+                log.warning(f"Photo bytes send failed: {e}")
 
-    if photo_sent:
-        if caption != full_text_msg:
-            rest = (body_escaped + "\n\n" + src_tag).strip()
-            await bot.send_message(
-                chat_id,
-                rest,
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-            )
-    else:
+        if not photo_sent:
+            try:
+                await bot.send_photo(
+                    chat_id,
+                    item["image"],
+                    caption=f"📰 <b>{title}</b>",
+                    parse_mode="HTML",
+                )
+                photo_sent = True
+            except Exception as e:
+                log.warning(f"Photo URL send failed: {e}")
+
+    if not photo_sent:
         await bot.send_message(
             chat_id,
-            full_text_msg,
+            f"📰 <b>{title}</b>",
             parse_mode="HTML",
             disable_web_page_preview=True,
         )
 
+    full_text = body
+    if src_tag:
+        full_text = f"{body}\n\n{src_tag}".strip()
+
+    if full_text:
+        for chunk in split_text(full_text):
+            await bot.send_message(
+                chat_id,
+                chunk,
+                disable_web_page_preview=True,
+            )
+
 
 async def prepare_item_full_text(item: dict):
-    full_text = await fetch_full_text(item["link"])
-    if full_text:
-        title_lower = item["title"].lower()
-        if full_text.lower().startswith(title_lower):
-            full_text = full_text[len(item["title"]):].lstrip(" -—–:|")
-    item["full_text"] = full_text
+    text, article_img = await fetch_article(item["link"])
+    item["full_text"] = text
+    if article_img and not item.get("image"):
+        item["image"] = article_img
+    elif article_img and not _is_good_image_url(item.get("image") or ""):
+        item["image"] = article_img
 
 
 async def publish_new_news():
@@ -388,7 +531,7 @@ async def cmd_start(message: Message):
 async def cmd_fetch(message: Message):
     if not _is_admin(message):
         return
-    await message.answer("🔄 Собираю полные новости Калининграда...")
+    await message.answer("🔄 Собираю новости Калининграда с картинками...")
     await publish_new_news()
     await message.answer("✅ Готово")
 
