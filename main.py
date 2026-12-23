@@ -1,7 +1,9 @@
 import asyncio
+import calendar
 import logging
 import os
 import re
+import time
 from typing import Optional
 
 import aiosqlite
@@ -13,9 +15,9 @@ from aiogram.filters import Command
 from aiogram.types import Message
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0"))
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0").strip())
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0").strip())
 DEEPL_API_KEY = os.environ.get("DEEPL_API_KEY", "").strip()
 
 RSS_SOURCES = [
@@ -33,7 +35,9 @@ EXCLUDE_KEYWORDS = [
 ]
 
 POLL_INTERVAL_MIN = 30
-PER_SOURCE_LIMIT = 10
+PER_SOURCE_LIMIT = 5
+MAX_POSTS_PER_CYCLE = 5
+MAX_AGE_HOURS = 6
 PUBLISH_DELAY_SEC = 3
 DB_PATH = "news.db"
 
@@ -46,6 +50,7 @@ log = logging.getLogger("news_bot")
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 scheduler = AsyncIOScheduler()
+seen_in_memory = set()
 
 
 async def health(request):
@@ -75,12 +80,15 @@ async def init_db():
 
 
 async def is_published(link: str) -> bool:
+    if link in seen_in_memory:
+        return True
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT 1 FROM published WHERE link = ?", (link,)) as cur:
             return await cur.fetchone() is not None
 
 
 async def mark_published(link: str):
+    seen_in_memory.add(link)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("INSERT OR IGNORE INTO published(link) VALUES (?)", (link,))
         await db.commit()
@@ -155,14 +163,31 @@ def _extract_image(entry) -> Optional[str]:
     return None
 
 
+def _entry_timestamp(entry) -> float:
+    dt = entry.get("published_parsed") or entry.get("updated_parsed")
+    if not dt:
+        return 0.0
+    try:
+        return float(calendar.timegm(dt))
+    except Exception:
+        return 0.0
+
+
 async def fetch_all():
     items = []
+    now_ts = time.time()
+    max_age_sec = MAX_AGE_HOURS * 3600
+
     for src in RSS_SOURCES:
         url, lang = src["url"], src.get("lang", "ru")
         try:
             feed = feedparser.parse(url)
             source_name = feed.feed.get("title", url)
             for entry in feed.entries[:PER_SOURCE_LIMIT]:
+                ts = _entry_timestamp(entry)
+                if ts <= 0 or (now_ts - ts) > max_age_sec:
+                    continue
+
                 title = _clean(entry.get("title", ""))
                 summary = _clean(entry.get("summary", ""))[:400]
                 link = entry.get("link", "")
@@ -180,9 +205,12 @@ async def fetch_all():
                     "image": image,
                     "source": source_name,
                     "lang": lang,
+                    "ts": ts,
                 })
         except Exception as e:
             log.error(f"RSS error {url}: {e}")
+
+    items.sort(key=lambda x: x["ts"], reverse=True)
     return items
 
 
@@ -199,6 +227,8 @@ async def publish_new_news():
     items = await fetch_all()
     published = 0
     for item in items:
+        if published >= MAX_POSTS_PER_CYCLE:
+            break
         if not item["link"]:
             continue
         if await is_published(item["link"]):
@@ -251,7 +281,7 @@ async def cmd_start(message: Message):
 async def cmd_fetch(message: Message):
     if not _is_admin(message):
         return
-    await message.answer("🔄 Собираю новости...")
+    await message.answer("🔄 Собираю свежие новости...")
     await publish_new_news()
     await message.answer("✅ Готово")
 
@@ -264,7 +294,8 @@ async def cmd_status(message: Message):
     await message.answer(
         f"📡 Канал: {CHANNEL_ID}\n"
         f"🗂 Опубликовано записей: {n}\n"
-        f"⏱ Интервал: {POLL_INTERVAL_MIN} мин"
+        f"⏱ Интервал: {POLL_INTERVAL_MIN} мин\n"
+        f"🕒 Только новости за последние {MAX_AGE_HOURS} ч"
     )
 
 
@@ -289,7 +320,7 @@ async def cmd_test(message: Message):
         except Exception as e:
             await message.answer(f"⚠️ {e}")
     if shown == 0:
-        await message.answer("Новостей по фильтрам не найдено.")
+        await message.answer("Свежих новостей сейчас нет.")
 
 
 async def main():
