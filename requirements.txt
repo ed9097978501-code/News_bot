@@ -3,3 +3,4 @@ feedparser
 apscheduler==3.10.4
 aiosqlite
 httpx
+trafilatura
